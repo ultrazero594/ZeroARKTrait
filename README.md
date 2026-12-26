@@ -76,4 +76,4 @@ ARK: Survival Ascended（飞升）服务器插件 —— **词条（Gene Trait�
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。
+MITNC-1.1（MIT + No Capture，SPDX: `LicenseRef-MITNC-1.1`，源可用、非 OSI 开源），见 [LICENSE](LICENSE)。
