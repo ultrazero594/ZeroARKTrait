@@ -50,7 +50,7 @@
 #include "IApiUtils.h"
 #include "ICommands.h"
 #include "IHooks.h"          // v1.24.3：照 HLNA 注册 SpawnedPawnFor hook
-#include "Timer.h"
+#include <chrono>
 
 // 极简 MySQL 客户端（自己读点数用）
 //   只依赖 ws2_32 + bcrypt（都是 Windows 系统库）⇒ 不违反"不要第三方依赖"
@@ -9981,7 +9981,16 @@ extern "C" __declspec(dllexport) void Plugin_Init()
     //   二选一处理掉，不许静默留着。这里只负责入队/写审计；真正的引擎动作在 Tick（Ready 后）执行。
     RecoverPendingOrders();
 
-    API::Timer::Get().RecurringExecute(FString(L"zeroark_trait_tick"), &Tick, 1, -1, false);
+    // The API timer singleton also touches game_api during process teardown.
+    // Use the existing main-thread timer dispatcher directly. Preserve the
+    // previous one-second gate without starting a worker or replaying missed ticks.
+    AsaApi::GetCommands().AddOnTimerCallback(FString(L"zeroark_trait_tick"),
+        [next = std::chrono::steady_clock::time_point{}]() mutable {
+            const auto now = std::chrono::steady_clock::now();
+            if (now < next) return;
+            next = now + std::chrono::seconds(1);
+            Tick();
+        });
     // v1.24.3：注册 SpawnedPawnFor hook（照 EnhancedHLNA）—— 玩家 pawn 生成那一刻就挂面板 buff
     //   hook 名与签名照抄 AsaApi 头文件（GameMode.h:2648 / IHooks.h:21）✓
     //   注册失败只记日志：Tick 里那套轮询补挂照旧兜底 ✓
@@ -10048,7 +10057,7 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 extern "C" __declspec(dllexport) void Plugin_Unload()
 {
     if (kUiPurchaseTransactionReady) { UiMainDispatcher().Stop(); UiIoWorker().Stop(); }
-    API::Timer::Get().UnloadTimer(FString(L"zeroark_trait_tick"));
+    AsaApi::GetCommands().RemoveOnTimerCallback(FString(L"zeroark_trait_tick"));
     // v1.24.3：撤掉 hook（别留悬空 detour）
     {
         auto& hooksUn = AsaApi::GetHooks();
