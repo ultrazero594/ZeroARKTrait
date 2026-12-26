@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 // MiniMysql.h —— 极简 MySQL 客户端（只读一个整数用）
 //
 // 为什么自己写（服主 2026-09-22 的架构约束）：
@@ -8,10 +8,10 @@
 //   ⇒ 但【点数存在 MySQL 里】，插件要自己读
 //
 // 权威先例：ArkShop.dll 的依赖表里【只有 WS2_32.dll】，没有任何 mysql 客户端 dll
-//   ⇒ 证明"用 Windows 套接字自己实现 MySQL 协议"这条路是通的
+//   ⇒ 证明"用 Windows 套接字自己实现 MySQL 协议"这条路是通的 ✓
 //
 // 本文件只依赖：WS2_32（套接字）+ bcrypt（SHA1/SHA256/HMAC，都是 Windows 系统库）
-//   ⇒ 不算第三方依赖
+//   ⇒ 不算第三方依赖 ✓
 //
 // 能力范围（够用就好，不做通用客户端）：
 //   - 读 server greeting、握手响应
@@ -27,6 +27,10 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <mutex>
+#include "DbServerError.h"
+#include "DbAuthTerminal.h"
+#include "DbGreeting.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "bcrypt.lib")
@@ -76,6 +80,24 @@ namespace minimysql
 
     // ────────────────────────────────── 连接对象
 
+    //  traitfix8h（3）：Winsock 只初始化一次 —— 原来 Open() 每次连库都 WSAStartup、
+    //   Close() 从不 WSACleanup，引用计数只增不减（泄漏）。改成进程内一次性初始化：
+    //   线程安全（call_once），且【不在】Close() 里配对 WSACleanup —— 短连接反复
+    //   开关 Winsock 反而更差；进程退出由系统回收。失败路径同样不会重复初始化
+    //   （once_flag 消费一次即定，WSAStartup 失败 ⇒ 之后所有 Open 都如实报错）。
+    inline bool EnsureWsaStartup(std::string& err)
+    {
+        static std::once_flag wsa_once;
+        static bool wsa_ok = false;
+        std::call_once(wsa_once, []()
+        {
+            WSADATA wsa;
+            wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        });
+        if (!wsa_ok) { err = "WSAStartup failed"; return false; }
+        return true;
+    }
+
     class Conn
     {
     public:
@@ -84,10 +106,10 @@ namespace minimysql
         // 连上去并完成认证。失败返回 false（调用方降级到 push 模式）
         bool Open(const std::string& host, int port,
                   const std::string& user, const std::string& pass,
-                  const std::string& db, std::string& err)
+                  const std::string& db, std::string& err, int* serverError = nullptr)
         {
-            WSADATA wsa;
-            if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { err = "WSAStartup failed"; return false; }
+            if (serverError) *serverError = 0;
+            if (!EnsureWsaStartup(err)) return false;
 
             addrinfo hints = {};
             hints.ai_family = AF_INET;
@@ -104,21 +126,54 @@ namespace minimysql
             sock_ = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
             if (sock_ == INVALID_SOCKET) { freeaddrinfo(res); err = "socket failed"; return false; }
 
-            // 连接 + 收发超时（必须设，否则服务器卡住会拖死游戏线程）
+            // 连接 + 收发超时（★ 必须设，否则服务器卡住会拖死游戏线程）
             DWORD tv = 5000;
             setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
             setsockopt(sock_, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
 
-            if (connect(sock_, res->ai_addr, (int)res->ai_addrlen) != 0)
+            // ★ 线程修复：connect() 本身是阻塞调用，【不受】上面 SO_RCVTIMEO/SO_SNDTIMEO 管 ——
+            //   Windows 上对不可达主机默认要卡 ~21 秒（TCP 重传退避），数据库一挂游戏线程就被拖死。
+            //   改法：先用非阻塞 connect 发起，再 select(5 秒) 等可写/出错，到点没连上就算失败；
+            //   之后恢复阻塞模式（后面的收发继续靠 SO_RCVTIMEO/SO_SNDTIMEO）。
             {
-                freeaddrinfo(res);
-                err = "connect failed";
-                Close();
-                return false;
+                u_long nb = 1;
+                ioctlsocket(sock_, FIONBIO, &nb);
+                int cr = connect(sock_, res->ai_addr, (int)res->ai_addrlen);
+                bool okc = false;
+                if (cr == 0)
+                {
+                    okc = true;                            // 立即连上（本机/低延迟局域网常见）
+                }
+                else if (WSAGetLastError() == WSAEWOULDBLOCK)
+                {
+                    fd_set we, ee;
+                    FD_ZERO(&we); FD_ZERO(&ee);
+                    FD_SET(sock_, &we); FD_SET(sock_, &ee);
+                    timeval ctv;
+                    ctv.tv_sec  = tv / 1000;               // 与收发超时同源：5 秒
+                    ctv.tv_usec = (tv % 1000) * 1000;
+                    const int sr = select(0, nullptr, &we, &ee, &ctv);
+                    if (sr > 0 && FD_ISSET(sock_, &we) && !FD_ISSET(sock_, &ee))
+                    {
+                        int soerr = 0;
+                        int slen = (int)sizeof(soerr);
+                        if (getsockopt(sock_, SOL_SOCKET, SO_ERROR, (char*)&soerr, &slen) == 0 && soerr == 0)
+                            okc = true;
+                    }
+                }
+                u_long bmode = 0;
+                ioctlsocket(sock_, FIONBIO, &bmode);       // 恢复阻塞模式
+                if (!okc)
+                {
+                    freeaddrinfo(res);
+                    err = "connect failed or timeout (5s)";
+                    Close();
+                    return false;
+                }
             }
             freeaddrinfo(res);
 
-            if (!Handshake(user, pass, db, err)) { Close(); return false; }
+            if (!Handshake(user, pass, db, err, serverError)) { Close(); return false; }
             return true;
         }
 
@@ -131,6 +186,17 @@ namespace minimysql
         // 只关心 OK 还是 ERR —— 用于"自建数据库"那三件事
         bool Exec(const std::string& sql, std::string& err)
         {
+            unsigned long long affected = 0;
+            return Exec(sql, affected, err);
+        }
+
+        //  修复（R-01②③）：
+        //    ② 0xFE 是 EOF 包、不是 OK —— 只有 0x00 才是"执行成功"。
+        //      原来把 0xFE 也当成功，恰恰会吃到上一条 SELECT 残留的终止 EOF。
+        //    ③ OK 包里带 affected_rows（扣点/退款要凭它确认"真的改到了 1 行"），
+        //      解析出来给调用方；不关心行数的旧签名走上面的转发。
+        bool Exec(const std::string& sql, unsigned long long& affected, std::string& err)
+        {
             if (sock_ == INVALID_SOCKET) { err = "not connected"; return false; }
             seq_ = 0;                                     // 新命令序号从 0 重开
             std::vector<uint8_t> q;
@@ -142,16 +208,25 @@ namespace minimysql
             if (!ReadPacket(pkt, err)) return false;
             if (pkt.empty()) { err = "empty response"; return false; }
             if (pkt[0] == 0xFF) { err = "server error: " + ErrText(pkt); return false; }
-            if (pkt[0] == 0x00 || pkt[0] == 0xFE) return true;   // OK
-            err = "unexpected response for non-select";
-            return false;
+            if (pkt[0] != 0x00)
+            {
+                err = "unexpected response for non-select";
+                return false;
+            }
+            // OK 包结构：0x00 + affected_rows(lenenc) + last_insert_id(lenenc) + status(2) + warnings(2)
+            affected = 0;
+            size_t pos = 1;
+            uint64_t n = 0;
+            if (!ReadLenEnc(pkt, pos, n)) { err = "bad OK packet"; return false; }
+            affected = (unsigned long long)n;
+            return true;
         }
 
         // 执行一条查询，返回第一行第一列的字符串（无行返回 false）
         bool QueryOne(const std::string& sql, std::string& out, std::string& err)
         {
             if (sock_ == INVALID_SOCKET) { err = "not connected"; return false; }
-            // MySQL 协议：每条【新命令】的包序号都必须从 0 重新开始
+            // ★ MySQL 协议：每条【新命令】的包序号都必须从 0 重新开始
             //   （否则服务器回 "Got packets out of order" —— 2026-09-22 实测踩到）
             seq_ = 0;
             std::vector<uint8_t> q;
@@ -189,16 +264,21 @@ namespace minimysql
             // 读第一行
             std::vector<uint8_t> row;
             if (!ReadPacket(row, err)) return false;
-            if (!row.empty() && row[0] == 0xFE) { err = "no rows"; return false; }   // EOF = 空结果
+            // EOF 包负载 < 9 字节（0xFE + status(2) + warnings(2)）；数据行首字段若恰是
+            //   8 字节 lenenc 也会以 0xFE 开头 ⇒ 按长度区分，不能只看首字节
+            if (!row.empty() && row[0] == 0xFE && row.size() < 9) { err = "no rows"; return false; }   // EOF = 空结果
             if (!row.empty() && row[0] == 0xFF) { err = "server error: " + ErrText(row); return false; }
 
             size_t rp = 0;
             uint64_t len = 0;
             if (!ReadLenEnc(row, rp, len)) { err = "bad row"; return false; }
-            if (len == 0xFFFFFFFFFFFFFFFFULL) { out.clear(); return true; }          // NULL
+            if (len == 0xFFFFFFFFFFFFFFFFULL) { out.clear(); return DrainResultSet(err); }           // NULL
             if (rp + len > row.size()) { err = "row overflow"; return false; }
             out.assign((const char*)row.data() + rp, (size_t)len);
-            return true;
+            //  修复（R-01①）：取到第一行不够 —— 必须把结果集读尽（读到终止 EOF）再返回。
+            //   否则残留的 EOF（以及多行时剩下的行）会留在连接上，被同一条连接上
+            //   紧接着的 Exec 当成对它的应答（此前 Exec 就把残留 EOF 当成了"成功"）。
+            return DrainResultSet(err);
         }
 
     private:
@@ -227,6 +307,21 @@ namespace minimysql
             out.assign(len, 0);
             if (len > 0 && !RecvAll(out.data(), len)) { err = "recv payload failed"; return false; }
             return true;
+        }
+
+        // 修复（R-01①）配套：把当前结果集剩下的包读尽 ——
+        //   其余数据行照单丢弃，直到终止 EOF（负载 < 9 字节的 0xFE）或 ERR。
+        bool DrainResultSet(std::string& err)
+        {
+            for (;;)
+            {
+                std::vector<uint8_t> pkt;
+                if (!ReadPacket(pkt, err)) return false;
+                if (pkt.empty()) { err = "empty packet in result set"; return false; }
+                if (pkt[0] == 0xFF) { err = "server error: " + ErrText(pkt); return false; }
+                if (pkt[0] == 0xFE && pkt.size() < 9) return true;   // 终止 EOF：结果集读尽
+                // 其余 = 数据行，继续丢弃
+            }
         }
 
         bool WritePacket(const std::vector<uint8_t>& payload, std::string& err)
@@ -284,34 +379,16 @@ namespace minimysql
 
         // ── 认证
         bool Handshake(const std::string& user, const std::string& pass,
-                       const std::string& db, std::string& err)
+                       const std::string& db, std::string& err, int* serverError)
         {
             std::vector<uint8_t> greet;
             if (!ReadPacket(greet, err)) return false;
             if (greet.empty() || greet[0] == 0xFF) { err = "server refused: " + ErrText(greet); return false; }
-            if (greet.size() < 34) { err = "short greeting"; return false; }
-
-            size_t p = 1;
-            while (p < greet.size() && greet[p] != 0) ++p;      // server version
-            ++p;
-            p += 4;                                             // thread id
-            std::vector<uint8_t> scramble(greet.begin() + p, greet.begin() + p + 8);
-            p += 8 + 1;                                         // +filler
-            uint16_t capLow = Rd16(&greet[p]); p += 2;           // capability (low)
-            p += 1 + 2;                                          // charset + status
-            uint16_t capHigh = Rd16(&greet[p]); p += 2;
-            uint32_t caps = (uint32_t)capLow | ((uint32_t)capHigh << 16);
-            uint8_t authLen = greet[p]; p += 1;
-            p += 10;                                             // reserved
-            // auth-plugin-data part 2（长度 = max(13, authLen-8)，末尾可能有 NUL）
-            size_t part2 = (size_t)((authLen > 8) ? (authLen - 8) : 13);
-            if (p + part2 > greet.size()) part2 = greet.size() - p;
-            for (size_t i = 0; i < part2 && i < 12; ++i)
-                if (greet[p + i] != 0) scramble.push_back(greet[p + i]);
-            p += part2;
-            std::string plugin;
-            if (p < greet.size()) plugin.assign((const char*)greet.data() + p);
-            while (!plugin.empty() && plugin.back() == 0) plugin.pop_back();
+            DbGreeting::Result greeting;
+            if (!DbGreeting::Parse(greet,greeting)) { err="invalid or unsupported greeting"; return false; }
+            const uint32_t caps=greeting.capabilities;
+            const std::vector<uint8_t>& scramble=greeting.scramble;
+            const std::string& plugin=greeting.plugin;
 
             const uint32_t CLIENT_LONG_PASSWORD     = 0x00000001;
             const uint32_t CLIENT_CONNECT_WITH_DB   = 0x00000008;
@@ -324,6 +401,9 @@ namespace minimysql
                              CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH |
                              CLIENT_TRANSACTIONS) & caps;
             if (!db.empty()) want |= (CLIENT_CONNECT_WITH_DB & caps);
+            // The response encoder and terminal parser require protocol 4.1.
+            // Pre-handshake ERR packets never supply a database bootstrap code.
+            if (!(want & CLIENT_PROTOCOL_41)) { err="server lacks protocol 4.1"; return false; }
 
             // 认证串
             std::vector<uint8_t> authResp;
@@ -381,11 +461,22 @@ namespace minimysql
 
             if (!WritePacket(r, err)) return false;
 
+            auto finishAuth = [&](const std::vector<uint8_t>& packet) {
+                int code=0; const auto result=DbAuthTerminal::Evaluate(packet,code,(want & CLIENT_PROTOCOL_41)!=0);
+                if(result==DbAuthTerminal::Result::Ok) return true;
+                if(result==DbAuthTerminal::Result::Error) { if(serverError) *serverError=code; err="auth failed: "+ErrText(packet); }
+                else err="invalid auth terminal packet";
+                return false;
+            };
+            auto fastAuthFinal = [&]() {
+                std::vector<uint8_t> finalPacket;
+                if(!ReadPacket(finalPacket,err))return false;
+                return finishAuth(finalPacket);
+            };
             std::vector<uint8_t> auth;
             if (!ReadPacket(auth, err)) return false;
             if (auth.empty()) { err = "empty auth reply"; return false; }
-            if (auth[0] == 0x00) return true;                        // OK
-            if (auth[0] == 0xFF) { err = "auth failed: " + ErrText(auth); return false; }
+            if (auth[0] == 0x00 || auth[0] == 0xFF) return finishAuth(auth);
             if (auth[0] == 0xFE)
             {
                 // AuthSwitchRequest：换插件重来（带上新的 scramble）
@@ -393,6 +484,7 @@ namespace minimysql
                 size_t q = 1;
                 std::string newPlugin;
                 while (q < auth.size() && auth[q] != 0) { newPlugin.push_back((char)auth[q]); ++q; }
+                if (q >= auth.size() || newPlugin.empty()) { err="bad auth switch"; return false; }
                 ++q;
                 std::vector<uint8_t> newScr(auth.begin() + q, auth.end());
                 while (!newScr.empty() && newScr.back() == 0) newScr.pop_back();
@@ -423,23 +515,16 @@ namespace minimysql
                 if (!WritePacket(resp, err)) return false;
                 std::vector<uint8_t> a2;
                 if (!ReadPacket(a2, err)) return false;
-                if (!a2.empty() && a2[0] == 0x00) return true;
-                if (!a2.empty() && a2[0] == 0xFF) { err = "auth failed: " + ErrText(a2); return false; }
+                if (!a2.empty() && (a2[0] == 0x00 || a2[0] == 0xFF)) return finishAuth(a2);
+                if (newPlugin == "caching_sha2_password" && a2.size() == 2 && a2[0] == 0x01 && a2[1] == 0x03) return fastAuthFinal();
                 err = "auth incomplete (plugin=" + newPlugin + ")";
                 return false;
             }
             if (auth[0] == 0x01)
             {
                 // AuthMoreData：caching_sha2 的 0x03=快认证成功 / 0x04=需要完整认证（要 RSA 或 TLS）
-                if (auth.size() >= 2 && auth[1] == 0x03)
-                {
-                    std::vector<uint8_t> ok;
-                    if (!ReadPacket(ok, err)) return false;
-                    if (!ok.empty() && ok[0] == 0x00) return true;
-                    err = "auth final step failed";
-                    return false;
-                }
-                err = "caching_sha2 full auth required (需 RSA/TLS) ⇒ 建议把该库账号改成 mysql_native_password";
+                if (auth.size() == 2 && auth[1] == 0x03) return fastAuthFinal();
+                err = "caching_sha2 full auth required (需 RSA/TLS) → 建议把该库账号改成 mysql_native_password";
                 return false;
             }
             err = "unexpected auth packet";

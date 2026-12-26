@@ -1,7 +1,7 @@
 # ZeroARKTrait
 
 ARK: Survival Ascended（飞升）服务器插件 —— **词条（Gene Trait）商店 / 管理工具**。
-基于 [AsaApi](https://github.com/ArkServerApi/AsaApi)（ArkServerAPI）2.03，纯 C++ 单编译单元，**不依赖任何第三方库**。
+基于 [AsaApi](https://github.com/ArkServerApi/AsaApi)（ArkServerAPI）2.11，纯 C++ 单编译单元，**不依赖任何第三方库**。
 
 > 官方做不到的事，这个插件能做：给**任意成年、跨物种**的恐龙**加 / 删 / 查**词条（官方 `givetrait` 必须手持基因扫描仪瞄准目标、按物种校验，而且没有删词条命令）。
 
@@ -20,7 +20,7 @@ ARK: Survival Ascended（飞升）服务器插件 —— **词条（Gene Trait�
 
 | 依赖 | 说明 |
 |---|---|
-| AsaApi **2.03** | 宿主框架（必需） |
+| AsaApi **2.11** | 宿主框架（必需） |
 | 官方 **Permissions** 插件 | **可选**，动态加载，没装也能正常跑（权限判断回退到内置闸门） |
 | 客户端 mod `ZeroTraitUI` | **可选**，只有用"图形面板"时才需要；纯命令行 / 聊天也能用 |
 | 第三方库 | **一个都没有** —— 数据库是手写的 `src/MiniMysql.h`，只依赖系统库 `ws2_32` + `bcrypt` |
@@ -44,11 +44,11 @@ ARK: Survival Ascended（飞升）服务器插件 —— **词条（Gene Trait�
 |---|---|
 | `ZeroARKTrait-settings.ini` | 商店设置：层级系数 / 点数模式 / 面板按键 / 折扣方式 / 权限 / 语言 / 进服提醒 |
 | `ZeroARKTrait-prices.ini` | 词条基础价 |
-| `ZeroARKTrait-species.ini` | 物种价值系数（官方中英名各一行；五档，上限 2 倍） |
+| `ZeroARKTrait-species-bp.ini / ZeroARKTrait-species-i18n.ini` | 物种价值系数（官方中英名各一行；五档，上限 2 倍） |
 | `ZeroARKTrait-discounts.ini` | 权限组折扣 |
 | `ZeroARKTrait-messages-{zh,en}.ini` | 玩家可见文案（含面板全部文字，可加语言） |
 | `trait_names.ini` | 词条别名表（别名 → 内部英文名） |
-| `zerotrait.ini` | 运行参数（搜索半径 / 分片预算 / 聊天查询 / 列表上限） |
+| `ZeroARKTrait-settings.ini` | 运行参数（搜索半径 / 分片预算 / 聊天查询 / 列表上限） |
 
 **逐键说明（中英双语）见 [`docs/ZeroARKTrait-config-guide.md`](docs/ZeroARKTrait-config-guide.md)**；
 `docs/Commented/` 里另有 8 个**带注释的完整副本** —— 插件会跳过 `#` / `;` 开头的行，所以可以直接改那份当正式配置用。

@@ -7,6 +7,7 @@
     </ProjectConfiguration>
   </ItemGroup>
   <PropertyGroup Label="Globals">
+    <FmtIncludeDir Condition="'$(FmtIncludeDir)'==''">$(MSBuildProjectDirectory)\extern\fmt</FmtIncludeDir>
     <VCProjectVersion>17.0</VCProjectVersion>
     <ProjectGuid>{8A4C1D22-6E5B-4F31-A7C2-1D2E3F4A5B60}</ProjectGuid>
     <RootNamespace>ZeroARKTrait</RootNamespace>
@@ -36,20 +37,22 @@
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
-      <AdditionalIncludeDirectories>$(SolutionDir)extern\fmt\;$(SolutionDir)extern\AsaApi\AsaApi\Core\Public\;$(SolutionDir)extern\AsaApi\AsaApi\Core\Public\API\UE\</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(FmtIncludeDir);$(AsaApiHeaders)\;$(AsaApiHeaders)\API\UE\</AdditionalIncludeDirectories>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
     </ClCompile>
     <Link>
+      <AdditionalOptions>/PDBALTPATH:ZeroARKTrait.pdb %(AdditionalOptions)</AdditionalOptions>
       <SubSystem>Windows</SubSystem>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
-      <AdditionalDependencies>$(SolutionDir)extern\AsaApi\out_lib\AsaApi.lib;$(CoreLibraryDependencies);%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(AsaApiImportLibrary);$(CoreLibraryDependencies);%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\Main.cpp" />
+    <ClInclude Include="src\*.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
